@@ -969,6 +969,149 @@ def test_an_unreadable_sprm_answers_none(rig, monkeypatch):
     assert rig.engine.idle
 
 
+# --- the unit labels every reply with item 0 (issue #7, a real S950, 2026-11-16) --------------------------------
+
+
+def _catalog_loaded(rig):
+    rig.controller.refresh_sample_list()
+    assert wait_until(lambda: rig.engine.idle and rig.engine.programs)
+
+
+def test_a_program_other_than_the_first_is_read_though_its_reply_says_item_0(rig):
+    rec = _ProgramRecorder(rig.controller)
+    rig.controller.request_program(1)
+    assert wait_until(lambda: rec.received)
+    slot, program = rec.received[0]
+    assert slot == 1 and program.name == "PAD PROG"
+    assert rig.engine.idle
+
+
+def test_a_sample_other_than_the_first_is_read_though_its_reply_says_item_0(rig):
+    received = []
+    rig.controller.s950_sample_params_received.connect(lambda slot, p: received.append((slot, p)))
+    rig.controller.request_sample_params(2)
+    assert wait_until(lambda: received)
+    slot, params = received[0]
+    assert slot == 2 and params.name == "PAD"
+
+
+def test_a_unit_that_echoes_the_item_number_still_works(qapp, monkeypatch):
+    r = _build(qapp, monkeypatch, FakeS950(echo_item_number=True))
+    try:
+        rec = _ProgramRecorder(r.controller)
+        r.controller.request_program(1)
+        assert wait_until(lambda: rec.received)
+        assert rec.received[0][1].name == "PAD PROG"
+    finally:
+        r.engine.cancel()
+
+
+def test_a_stray_reply_for_another_program_is_not_taken_for_the_one_asked_for(rig):
+    _catalog_loaded(rig)
+    rec = _ProgramRecorder(rig.controller)
+    rig.controller.request_program(1)
+    # program 0's data, header number 0: what a late reply for another request looks like. The real reply is still queued.
+    stray = s.build_akai_data(s.FUNC_PRGM, 0, rig.fake.programs[0].to_payload())
+    rig.engine.handle_sysex(bytes(stray))
+    assert rec.received == []
+    assert rig.engine._pending is not None  # still waiting for the right one
+    assert wait_until(lambda: rec.received)
+    assert rec.received[0][1].name == "PAD PROG"
+
+
+def test_a_reply_with_another_item_number_and_no_content_check_is_still_a_stray(rig):
+    # the plain catalog request has nothing to compare, so only its own number (0) counts
+    rig.engine._request(s.FUNC_CAT, 0, s.FUNC_CAT, lambda m: None, "x")
+    rig.engine.handle_sysex(bytes(s.build_akai_data(s.FUNC_CAT, 5, b"")))
+    assert rig.engine._pending is not None
+    rig.engine._pending = None
+    rig.engine._reply_timer.stop()
+
+
+def test_the_slot_stays_the_one_asked_for_after_a_reply_labelled_0(rig):
+    # handlers read message.num as the slot, so it is put back to the requested one
+    _catalog_loaded(rig)
+    seen = []
+    rig.engine._request(
+        s.FUNC_RPRGM,
+        1,
+        s.FUNC_PRGM,
+        seen.append,
+        "program 1",
+        rig.engine._named_in_catalog("program", 1),
+    )
+    rig.engine.handle_sysex(bytes(s.build_akai_data(s.FUNC_PRGM, 0, rig.fake.programs[1].to_payload())))
+    assert [m.num for m in seen] == [1]
+
+
+def test_a_stray_reply_for_a_request_for_slot_0_is_checked_too(rig):
+    # the unit's header always says 0, so for slot 0 the number proves nothing either
+    _catalog_loaded(rig)
+    rec = _ProgramRecorder(rig.controller)
+    rig.controller.request_program(0)
+    stray = s.build_akai_data(s.FUNC_PRGM, 0, rig.fake.programs[1].to_payload())
+    rig.engine.handle_sysex(bytes(stray))
+    assert rec.received == []
+    assert rig.engine._pending is not None
+    assert wait_until(lambda: rec.received)
+    assert rec.received[0][1].name == "DRUMS"
+
+
+def test_a_reply_the_check_rejects_is_logged_as_a_warning_and_not_counted_as_a_stray(rig, caplog):
+    import logging
+
+    caplog.set_level(logging.DEBUG, logger="akaisds")
+    _catalog_loaded(rig)
+    rig.engine.programs = [(n, "RENAMED" if n == 1 else name) for n, name in rig.engine.programs]  # the catalog is stale
+    rec = _ProgramRecorder(rig.controller)
+    rig.engine.reply_timeout_ms = 50
+    rig.controller.request_program(1)
+    assert wait_until(lambda: rec.received)
+    assert rec.received == [(1, None)]  # the reply was dropped, so this ends as a timeout
+    assert rig.rec.status_has("No reply")
+    assert any(
+        r.levelno == logging.WARNING and "dropped a reply to program 1" in r.getMessage() for r in caplog.records
+    )
+    assert rig.engine._unexpected_akai == 0
+
+
+def test_a_sample_settings_read_back_checks_whose_reply_it_is(rig, monkeypatch):
+    # the handler compares only the fields that were changed, so the reply's name decides
+    seen = []
+    monkeypatch.setattr(rig.engine, "_on_sample_write_readback", seen.append)
+    rig.engine._op = "sample_write"
+    rig.engine._program_slot = 1
+    rig.engine._write_merged = rig.fake.samples[1]["params"]
+    rig.engine._read_back_sample()
+    other = s.build_akai_data(s.FUNC_SPRM, 0, rig.fake.samples[0]["params"].to_payload())
+    rig.engine.handle_sysex(bytes(other))
+    assert seen == []
+    assert rig.engine._pending is not None
+    mine = s.build_akai_data(s.FUNC_SPRM, 0, rig.fake.samples[1]["params"].to_payload())
+    rig.engine.handle_sysex(bytes(mine))
+    assert [m.num for m in seen] == [1]
+    rig.engine._reset()
+
+
+def test_the_post_upload_read_takes_the_length_that_was_sent_or_the_catalogs_name(rig):
+    import dataclasses
+
+    _catalog_loaded(rig)
+    params = rig.fake.samples[0]["params"]
+    rig.engine._slot = 0
+    rig.engine._words = [s.SILENCE_WORD] * params.total_words
+
+    def reply(p):
+        return s.parse_akai(bytes(s.build_akai_data(s.FUNC_SPRM, 0, p.to_payload())))
+
+    assert rig.engine._is_the_uploaded_sample(reply(params))
+    padded = dataclasses.replace(params, total_words=params.total_words + 37)
+    assert rig.engine._is_the_uploaded_sample(reply(padded))  # another length, but the catalog's name for the slot
+    other = dataclasses.replace(rig.fake.samples[1]["params"], total_words=params.total_words + 37)
+    assert not rig.engine._is_the_uploaded_sample(reply(other))
+    rig.engine._words = None
+
+
 # --- logging: operation start, and the stream of unexpected messages that points at something echoing replies ---
 
 
